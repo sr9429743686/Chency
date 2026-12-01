@@ -61,8 +61,11 @@ def calc_growth(curr, prev):
         return None
     return round(((curr - prev) / abs(prev)) * 100.0, 1)
 
+def normalize_comp_key(name):
+    s = re.sub(r"\b(limited|ltd|india|ind|private|pvt|corp|corporation)\b", "", str(name or "").lower())
+    return re.sub(r"[^a-z0-9]", "", s)
+
 def month_to_fy_quarter(label):
-    # e.g. "Sep 2026" -> "Q2 FY27"
     m = re.search(r"(Mar|Jun|Sep|Dec)\s+(\d{4})", label, re.I)
     if not m:
         return label
@@ -75,28 +78,49 @@ def month_to_fy_quarter(label):
         return f"Q3 FY{str(yr + 1)[-2:]}"
     return f"Q4 FY{str(yr)[-2:]}"
 
-def extract_company_query(title):
-    clean = re.split(r"[:|\-–—]|Q[1-4]\s*FY|Quarterly|Results|Reports|Posts", title, maxsplit=1, flags=re.I)[0]
-    clean = re.sub(r"\b(Limited|Ltd|India|Share|Stock|News|Update)\b", "", clean, flags=re.I)
-    return " ".join(clean.split()).strip()[:45]
+def extract_candidate_queries(post):
+    queries = []
+    title = post.get("title", "")
+    labels = post.get("labels", [])
+
+    generic = {
+        "STOCKS RESULT", "MARKET NEWS", "IPO", "INTRADAY", "TOP 10 STOCKS",
+        "DEBT FREE 10 STOCKS", "GOLD", "SILVER", "LARGE CAP", "MID CAP",
+        "SMALL CAP", "NSE", "BSE", "STOCK MARKET"
+    }
+    for lb in labels:
+        if str(lb).strip().upper() not in generic and len(str(lb).strip()) >= 3:
+            queries.append(str(lb).strip())
+
+    clean = re.split(r"[:|\-–—]|Q[1-4]\s*FY|Quarterly|Results|Reports|Posts|Declares|Announces|Bags|Wins", title, maxsplit=1, flags=re.I)[0]
+    clean = re.sub(r"\b(Limited|Ltd|India|Share|Stock|News|Update|Top\s*\d+|Best|Debt[\-\s]*Free)\b", "", clean, flags=re.I)
+    clean = " ".join(clean.split()).strip()[:45]
+    if len(clean) >= 3 and clean not in queries:
+        queries.append(clean)
+
+    return queries
 
 def fetch_screener_quarterly(company_query):
     if len(company_query) < 2:
-        return None
+        return None, "Query too short"
     s_url = f"https://www.screener.in/api/company/search/?q={urllib.parse.quote(company_query)}"
     sr = requests.get(s_url, headers=HEADERS, timeout=12)
-    if sr.status_code != 200 or not sr.json():
-        return None
-    comp = sr.json()[0]
+    if sr.status_code != 200:
+        return None, f"Screener search HTTP {sr.status_code}"
+    arr = sr.json()
+    if not arr:
+        return None, f"Not found on Screener for '{company_query}'"
+
+    comp = arr[0]
+    screener_slug = comp.get("url", "").strip().lower()
     page_url = f"https://www.screener.in{comp['url']}"
     pr = requests.get(page_url, headers=HEADERS, timeout=15)
     if pr.status_code != 200:
-        return None
+        return None, f"Screener page HTTP {pr.status_code}"
 
     soup = BeautifulSoup(pr.text, "html.parser")
     basis = "Consolidated" if "consolidated" in pr.url.lower() else "Standalone"
 
-    # Extract Top Ratios
     ratios = {}
     for li in soup.select("#top-ratios li"):
         name_el = li.select_one(".name")
@@ -104,32 +128,30 @@ def fetch_screener_quarterly(company_query):
         if name_el and val_el:
             ratios[name_el.get_text(strip=True).lower()] = parse_float(val_el.get_text(strip=True))
 
-    # Extract Debt/Equity from Balance Sheet or Ratios
     debt_eq = ratios.get("debt to equity")
     is_debt_free = (debt_eq is not None and debt_eq <= 0.1)
 
-    # Extract Quarterly Results Table
     q_sec = soup.select_one("#quarters table")
     if not q_sec:
-        return None
+        return None, "No #quarters table on Screener"
 
     headers = [th.get_text(strip=True) for th in q_sec.select("thead th")][1:]
     if len(headers) < 2:
-        return None
+        return None, "Not enough quarter columns"
 
     rows = {}
     for tr in q_sec.select("tbody tr"):
         tds = [td.get_text(strip=True) for td in tr.select("td")]
         if len(tds) > 1:
-            row_key = re.sub(r"\s*\+\s*$", "", tds[0]).strip().lower()
+            row_key = re.sub(r"[^a-z\s]", "", tds[0].lower()).strip()
             rows[row_key] = [parse_float(x) for x in tds[1:]]
 
     rev_arr = rows.get("sales") or rows.get("revenue") or []
-    op_arr = rows.get("operating profit") or rows.get("financing profit") or []
+    gp_arr = rows.get("operating profit") or rows.get("financing profit") or rows.get("profit before tax") or []
     np_arr = rows.get("net profit") or []
 
     if not rev_arr or not np_arr:
-        return None
+        return None, f"Missing Sales/Net Profit rows (found keys: {list(rows.keys())[:5]})"
 
     idx = len(headers) - 1
     curr_lbl = headers[idx]
@@ -148,6 +170,7 @@ def fetch_screener_quarterly(company_query):
 
     return {
         "company": comp.get("name", company_query),
+        "screener_slug": screener_slug,
         "basis": basis,
         "cmp": ratios.get("current price"),
         "market_cap": ratios.get("market cap"),
@@ -162,27 +185,27 @@ def fetch_screener_quarterly(company_query):
         "rev_curr": rev_arr[idx],
         "rev_qoq_prev": rev_arr[qoq_idx] if qoq_idx is not None and qoq_idx < len(rev_arr) else None,
         "rev_yoy_prev": rev_arr[yoy_idx] if yoy_idx is not None and yoy_idx < len(rev_arr) else None,
-        "op_curr": op_arr[idx] if idx < len(op_arr) else None,
-        "op_qoq_prev": op_arr[qoq_idx] if qoq_idx is not None and qoq_idx < len(op_arr) else None,
-        "op_yoy_prev": op_arr[yoy_idx] if yoy_idx is not None and yoy_idx < len(op_arr) else None,
+        "gp_curr": gp_arr[idx] if idx < len(gp_arr) else None,
+        "gp_qoq_prev": gp_arr[qoq_idx] if qoq_idx is not None and qoq_idx < len(gp_arr) else None,
+        "gp_yoy_prev": gp_arr[yoy_idx] if yoy_idx is not None and yoy_idx < len(gp_arr) else None,
         "np_curr": np_arr[idx],
         "np_qoq_prev": np_arr[qoq_idx] if qoq_idx is not None and qoq_idx < len(np_arr) else None,
         "np_yoy_prev": np_arr[yoy_idx] if yoy_idx is not None and yoy_idx < len(np_arr) else None,
         "quarterly_history": history,
-    }
+    }, "OK"
 
 def triple_verify_record(rec):
-    # Verification Pass 1: Core fields must exist
+    # Pass 1: Core numbers present
     if not rec or rec.get("rev_curr") is None or rec.get("np_curr") is None:
         return None
-    # Verification Pass 2: Independent YoY & QoQ Recalculation
+    # Pass 2: Independent YoY & QoQ Recalculation
     rec["rev_qoq"] = calc_growth(rec["rev_curr"], rec["rev_qoq_prev"])
     rec["rev_yoy"] = calc_growth(rec["rev_curr"], rec["rev_yoy_prev"])
-    rec["op_qoq"] = calc_growth(rec["op_curr"], rec["op_qoq_prev"])
-    rec["op_yoy"] = calc_growth(rec["op_curr"], rec["op_yoy_prev"])
+    rec["gp_qoq"] = calc_growth(rec.get("gp_curr"), rec.get("gp_qoq_prev"))
+    rec["gp_yoy"] = calc_growth(rec.get("gp_curr"), rec.get("gp_yoy_prev"))
     rec["net_profit_qoq"] = calc_growth(rec["np_curr"], rec["np_qoq_prev"])
     rec["net_profit_yoy"] = calc_growth(rec["np_curr"], rec["np_yoy_prev"])
-    # Verification Pass 3: History consistency check
+    # Pass 3: History consistency check
     if not rec.get("quarterly_history") or rec["quarterly_history"][-1]["net_profit"] != rec["np_curr"]:
         return None
     return rec
@@ -191,9 +214,17 @@ def main():
     posts, _ = gh_read_json("posts/index.json", default=[])
     existing_payload, sha = gh_read_json(DATA_PATH, default={"active_quarter": "", "results": []})
     active_q = existing_payload.get("active_quarter", "")
-    results_map = {r["company"].lower(): r for r in existing_payload.get("results", [])}
 
-    # Filter all result posts from website
+    # 3-Layer Deduplication Maps
+    results_map = {}
+    seen_slugs = set()
+    for r in existing_payload.get("results", []):
+        k = normalize_comp_key(r.get("company", ""))
+        if k and k not in results_map:
+            results_map[k] = r
+            if r.get("screener_slug"):
+                seen_slugs.add(r["screener_slug"])
+
     result_posts = [
         p for p in (posts or [])
         if "STOCKS RESULT" in [str(l).upper() for l in p.get("labels", [])]
@@ -202,31 +233,56 @@ def main():
     print(f"🔎 Found {len(result_posts)} result posts on marketmunafa.com to scan.")
 
     for p in result_posts:
-        comp_q = extract_company_query(p.get("title", ""))
-        if not comp_q:
+        title = p.get("title", "")
+        queries = extract_candidate_queries(p)
+        print(f"➡️ Scanning Post: '{title}' | Queries: {queries}")
+        if not queries:
+            print("   ⏭️ Skipped: Could not extract company name.")
             continue
-        try:
-            raw = fetch_screener_quarterly(comp_q)
-            verified = triple_verify_record(raw)
-            if not verified:
-                continue
 
-            # Auto-Wipe if New Quarter Season Starts (e.g., Q1 -> Q2)
-            q_tag = verified["quarter_tag"]
-            if active_q and q_tag != active_q:
-                # Check if newer quarter
-                print(f"🔄 New Quarter Detected ({active_q} -> {q_tag})! Auto-resetting old quarter data.")
-                results_map = {}
-            active_q = q_tag
+        if any(normalize_comp_key(q) in results_map for q in queries):
+            print("   ⏭️ Duplicate Blocked: Company already exists in active quarter.")
+            continue
 
-            verified["post_url"] = p.get("url", "")
-            verified["date"] = str(p.get("iso_date", ""))[:10] or datetime.now(IST_TZ).strftime("%Y-%m-%d")
-            verified["date_display"] = p.get("date", verified["date"])
-            results_map[verified["company"].lower()] = verified
-            print(f"   ✅ Verified (3/3): {verified['company']} | {q_tag} | NP: ₹{verified['np_curr']} Cr")
-            time.sleep(1.5)
-        except Exception as e:
-            print(f"   ⚠️ Skipped '{comp_q}': {e}")
+        matched_rec = None
+        for q in queries:
+            raw, reason = fetch_screener_quarterly(q)
+            if raw:
+                verified = triple_verify_record(raw)
+                if verified:
+                    matched_rec = verified
+                    break
+                else:
+                    print(f"   ⚠️ Failed 3-pass verification for '{q}'")
+            else:
+                print(f"   ℹ️ Query '{q}': {reason}")
+            time.sleep(1.2)
+
+        if not matched_rec:
+            continue
+
+        q_tag = matched_rec["quarter_tag"]
+        if active_q and q_tag != active_q:
+            print(f"🔄 New Quarter Detected ({active_q} -> {q_tag})! Auto-resetting old quarter data.")
+            results_map = {}
+            seen_slugs = set()
+        active_q = q_tag
+
+        comp_key = normalize_comp_key(matched_rec["company"])
+        slug = matched_rec.get("screener_slug", "")
+
+        if comp_key in results_map or (slug and slug in seen_slugs):
+            print(f"   ⏭️ Duplicate Blocked: '{matched_rec['company']}' already saved for {q_tag}.")
+            continue
+
+        matched_rec["post_url"] = p.get("url", "")
+        matched_rec["date"] = str(p.get("iso_date", ""))[:10] or datetime.now(IST_TZ).strftime("%Y-%m-%d")
+        matched_rec["date_display"] = p.get("date", matched_rec["date"])
+
+        results_map[comp_key] = matched_rec
+        if slug:
+            seen_slugs.add(slug)
+        print(f"   ✅ Verified (3/3) & Added: {matched_rec['company']} | {q_tag} | Rev: ₹{matched_rec['rev_curr']} Cr | GP: ₹{matched_rec['gp_curr']} Cr | NP: ₹{matched_rec['np_curr']} Cr")
 
     final_list = sorted(results_map.values(), key=lambda x: x.get("date", ""), reverse=True)
     out_payload = {
@@ -235,7 +291,7 @@ def main():
         "results": final_list,
     }
     gh_write_json(DATA_PATH, out_payload, sha=sha, msg=f"Update {len(final_list)} verified quarterly results ({active_q})")
-    print(f"🎉 Saved {len(final_list)} verified companies to {DATA_PATH}!")
+    print(f"🎉 Saved {len(final_list)} unique verified companies to {DATA_PATH}!")
 
 if __name__ == "__main__":
     main()
