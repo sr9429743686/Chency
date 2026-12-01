@@ -62,7 +62,7 @@ def calc_growth(curr, prev):
     return round(((curr - prev) / abs(prev)) * 100.0, 1)
 
 def normalize_comp_key(name):
-    s = re.sub(r"\b(limited|ltd|india|ind|private|pvt|corp|corporation)\b", "", str(name or "").lower())
+    s = re.sub(r"\b(limited|ltd|private|pvt|corp|corporation)\b", "", str(name or "").lower())
     return re.sub(r"[^a-z0-9]", "", s)
 
 def month_to_fy_quarter(label):
@@ -78,27 +78,43 @@ def month_to_fy_quarter(label):
         return f"Q3 FY{str(yr + 1)[-2:]}"
     return f"Q4 FY{str(yr)[-2:]}"
 
-def extract_candidate_queries(post):
-    queries = []
-    title = post.get("title", "")
+def extract_companies_from_post(post):
+    """એક જ ટાઇટલમાં રહેલી એક અથવા વધુ કંપનીઓના નામ ચોકસાઈથી અલગ પાડે છે."""
+    companies = []
+    title = post.get("title", "").strip()
     labels = post.get("labels", [])
 
+    # 1. Remove site/generic prefixes like "Market Munafa:"
+    clean_title = re.sub(r"^(Market\s*Munafa|Breaking|Update|Mid-Day\s*Update|Balance\s*Sheet\s*Strength)\s*[:|\-–—]\s*", "", title, flags=re.I).strip()
+
+    # 2. Cut everything after action/event phrases
+    cut_pattern = (
+        r"\b(Board\s+Meets?|Lead|Leads|Leading|Financial\s+Performance|Financial\s+Results?|"
+        r"Quarterly\s+Results?|Q[1-4]\s*FY|Q[1-4]\s+Results?|Results?|Earnings?|Reports?|"
+        r"Posts?|Declares?|Announces?|Unveils?|Bags?|Wins?|Low[\-\s]*Debt|Top\s*\d+)\b|[:|\-–—]"
+    )
+    head_part = re.split(cut_pattern, clean_title, maxsplit=1, flags=re.I)[0].strip()
+
+    # 3. Split multiple companies separated by ",", "&", or " and "
+    parts = re.split(r"\s*,\s*|\s*&\s*|\s+\band\b\s+", head_part, flags=re.I)
+    for part in parts:
+        c = re.sub(r"\b(Limited|Ltd|Share|Stock|News|Update)\b", "", part, flags=re.I)
+        c = " ".join(c.split()).strip(" .,-")
+        if len(c) >= 3 and c.lower() not in ("market munafa", "top", "best", "stocks") and c not in companies:
+            companies.append(c)
+
+    # 4. Also check non-generic labels
     generic = {
         "STOCKS RESULT", "MARKET NEWS", "IPO", "INTRADAY", "TOP 10 STOCKS",
         "DEBT FREE 10 STOCKS", "GOLD", "SILVER", "LARGE CAP", "MID CAP",
-        "SMALL CAP", "NSE", "BSE", "STOCK MARKET"
+        "SMALL CAP", "NSE", "BSE", "STOCK MARKET", "MARKET WIDE"
     }
     for lb in labels:
-        if str(lb).strip().upper() not in generic and len(str(lb).strip()) >= 3:
-            queries.append(str(lb).strip())
+        lb_clean = str(lb).strip()
+        if lb_clean.upper() not in generic and len(lb_clean) >= 3 and lb_clean not in companies:
+            companies.append(lb_clean)
 
-    clean = re.split(r"[:|\-–—]|Q[1-4]\s*FY|Quarterly|Results|Reports|Posts|Declares|Announces|Bags|Wins", title, maxsplit=1, flags=re.I)[0]
-    clean = re.sub(r"\b(Limited|Ltd|India|Share|Stock|News|Update|Top\s*\d+|Best|Debt[\-\s]*Free)\b", "", clean, flags=re.I)
-    clean = " ".join(clean.split()).strip()[:45]
-    if len(clean) >= 3 and clean not in queries:
-        queries.append(clean)
-
-    return queries
+    return companies
 
 def fetch_screener_quarterly(company_query):
     if len(company_query) < 2:
@@ -195,17 +211,14 @@ def fetch_screener_quarterly(company_query):
     }, "OK"
 
 def triple_verify_record(rec):
-    # Pass 1: Core numbers present
     if not rec or rec.get("rev_curr") is None or rec.get("np_curr") is None:
         return None
-    # Pass 2: Independent YoY & QoQ Recalculation
     rec["rev_qoq"] = calc_growth(rec["rev_curr"], rec["rev_qoq_prev"])
     rec["rev_yoy"] = calc_growth(rec["rev_curr"], rec["rev_yoy_prev"])
     rec["gp_qoq"] = calc_growth(rec.get("gp_curr"), rec.get("gp_qoq_prev"))
     rec["gp_yoy"] = calc_growth(rec.get("gp_curr"), rec.get("gp_yoy_prev"))
     rec["net_profit_qoq"] = calc_growth(rec["np_curr"], rec["np_qoq_prev"])
     rec["net_profit_yoy"] = calc_growth(rec["np_curr"], rec["np_yoy_prev"])
-    # Pass 3: History consistency check
     if not rec.get("quarterly_history") or rec["quarterly_history"][-1]["net_profit"] != rec["np_curr"]:
         return None
     return rec
@@ -215,7 +228,6 @@ def main():
     existing_payload, sha = gh_read_json(DATA_PATH, default={"active_quarter": "", "results": []})
     active_q = existing_payload.get("active_quarter", "")
 
-    # 3-Layer Deduplication Maps
     results_map = {}
     seen_slugs = set()
     for r in existing_payload.get("results", []):
@@ -228,61 +240,54 @@ def main():
     result_posts = [
         p for p in (posts or [])
         if "STOCKS RESULT" in [str(l).upper() for l in p.get("labels", [])]
-        or re.search(r"\b(q[1-4]|quarterly\s*result|net\s*profit|earnings)\b", p.get("title", ""), re.I)
+        or re.search(r"\b(q[1-4]|quarterly\s*result|net\s*profit|earnings|financial\s*performance)\b", p.get("title", ""), re.I)
     ]
     print(f"🔎 Found {len(result_posts)} result posts on marketmunafa.com to scan.")
 
     for p in result_posts:
         title = p.get("title", "")
-        queries = extract_candidate_queries(p)
-        print(f"➡️ Scanning Post: '{title}' | Queries: {queries}")
-        if not queries:
-            print("   ⏭️ Skipped: Could not extract company name.")
-            continue
+        companies = extract_companies_from_post(p)
+        print(f"➡️ Scanning Post: '{title}' | Extracted Companies: {companies}")
 
-        if any(normalize_comp_key(q) in results_map for q in queries):
-            print("   ⏭️ Duplicate Blocked: Company already exists in active quarter.")
-            continue
+        for comp_q in companies:
+            if normalize_comp_key(comp_q) in results_map:
+                print(f"   ⏭️ Duplicate Blocked: '{comp_q}' already exists.")
+                continue
 
-        matched_rec = None
-        for q in queries:
-            raw, reason = fetch_screener_quarterly(q)
-            if raw:
-                verified = triple_verify_record(raw)
-                if verified:
-                    matched_rec = verified
-                    break
-                else:
-                    print(f"   ⚠️ Failed 3-pass verification for '{q}'")
-            else:
-                print(f"   ℹ️ Query '{q}': {reason}")
-            time.sleep(1.2)
+            raw, reason = fetch_screener_quarterly(comp_q)
+            if not raw:
+                print(f"   ℹ️ '{comp_q}': {reason}")
+                time.sleep(1.0)
+                continue
 
-        if not matched_rec:
-            continue
+            verified = triple_verify_record(raw)
+            if not verified:
+                print(f"   ⚠️ Failed 3-pass verification for '{comp_q}'")
+                continue
 
-        q_tag = matched_rec["quarter_tag"]
-        if active_q and q_tag != active_q:
-            print(f"🔄 New Quarter Detected ({active_q} -> {q_tag})! Auto-resetting old quarter data.")
-            results_map = {}
-            seen_slugs = set()
-        active_q = q_tag
+            q_tag = verified["quarter_tag"]
+            if active_q and q_tag != active_q:
+                print(f"🔄 New Quarter Detected ({active_q} -> {q_tag})! Auto-resetting old quarter data.")
+                results_map = {}
+                seen_slugs = set()
+            active_q = q_tag
 
-        comp_key = normalize_comp_key(matched_rec["company"])
-        slug = matched_rec.get("screener_slug", "")
+            comp_key = normalize_comp_key(verified["company"])
+            slug = verified.get("screener_slug", "")
 
-        if comp_key in results_map or (slug and slug in seen_slugs):
-            print(f"   ⏭️ Duplicate Blocked: '{matched_rec['company']}' already saved for {q_tag}.")
-            continue
+            if comp_key in results_map or (slug and slug in seen_slugs):
+                print(f"   ⏭️ Duplicate Blocked: '{verified['company']}' already saved for {q_tag}.")
+                continue
 
-        matched_rec["post_url"] = p.get("url", "")
-        matched_rec["date"] = str(p.get("iso_date", ""))[:10] or datetime.now(IST_TZ).strftime("%Y-%m-%d")
-        matched_rec["date_display"] = p.get("date", matched_rec["date"])
+            verified["post_url"] = p.get("url", "")
+            verified["date"] = str(p.get("iso_date", ""))[:10] or datetime.now(IST_TZ).strftime("%Y-%m-%d")
+            verified["date_display"] = p.get("date", verified["date"])
 
-        results_map[comp_key] = matched_rec
-        if slug:
-            seen_slugs.add(slug)
-        print(f"   ✅ Verified (3/3) & Added: {matched_rec['company']} | {q_tag} | Rev: ₹{matched_rec['rev_curr']} Cr | GP: ₹{matched_rec['gp_curr']} Cr | NP: ₹{matched_rec['np_curr']} Cr")
+            results_map[comp_key] = verified
+            if slug:
+                seen_slugs.add(slug)
+            print(f"   ✅ Verified (3/3) & Added: {verified['company']} | {q_tag} | Rev: ₹{verified['rev_curr']} Cr | GP: ₹{verified['gp_curr']} Cr | NP: ₹{verified['np_curr']} Cr")
+            time.sleep(1.5)
 
     final_list = sorted(results_map.values(), key=lambda x: x.get("date", ""), reverse=True)
     out_payload = {
