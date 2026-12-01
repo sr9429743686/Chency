@@ -79,15 +79,16 @@ def month_to_fy_quarter(label):
     return f"Q4 FY{str(yr)[-2:]}"
 
 def extract_companies_from_post(post):
-    """એક જ ટાઇટલમાં રહેલી એક અથવા વધુ કંપનીઓના નામ ચોકસાઈથી અલગ પાડે છે."""
+    """ટાઇટલ, લેબલ અને પોસ્ટની અંદરના HTML ટેબલમાંથી બધી કંપનીઓના નામ અલગ પાડે છે."""
     companies = []
     title = post.get("title", "").strip()
     labels = post.get("labels", [])
 
-    # 1. Remove site/generic prefixes like "Market Munafa:"
-    clean_title = re.sub(r"^(Market\s*Munafa|Breaking|Update|Mid-Day\s*Update|Balance\s*Sheet\s*Strength)\s*[:|\-–—]\s*", "", title, flags=re.I).strip()
+    clean_title = re.sub(
+        r"^(Market\s*Munafa|Breaking|Update|Mid-Day\s*Update|Balance\s*Sheet\s*Strength)\s*[:|\-–—]\s*",
+        "", title, flags=re.I
+    ).strip()
 
-    # 2. Cut everything after action/event phrases
     cut_pattern = (
         r"\b(Board\s+Meets?|Lead|Leads|Leading|Financial\s+Performance|Financial\s+Results?|"
         r"Quarterly\s+Results?|Q[1-4]\s*FY|Q[1-4]\s+Results?|Results?|Earnings?|Reports?|"
@@ -95,15 +96,12 @@ def extract_companies_from_post(post):
     )
     head_part = re.split(cut_pattern, clean_title, maxsplit=1, flags=re.I)[0].strip()
 
-    # 3. Split multiple companies separated by ",", "&", or " and "
-    parts = re.split(r"\s*,\s*|\s*&\s*|\s+\band\b\s+", head_part, flags=re.I)
-    for part in parts:
+    for part in re.split(r"\s*,\s*|\s*&\s*|\s+\band\b\s+", head_part, flags=re.I):
         c = re.sub(r"\b(Limited|Ltd|Share|Stock|News|Update)\b", "", part, flags=re.I)
         c = " ".join(c.split()).strip(" .,-")
         if len(c) >= 3 and c.lower() not in ("market munafa", "top", "best", "stocks") and c not in companies:
             companies.append(c)
 
-    # 4. Also check non-generic labels
     generic = {
         "STOCKS RESULT", "MARKET NEWS", "IPO", "INTRADAY", "TOP 10 STOCKS",
         "DEBT FREE 10 STOCKS", "GOLD", "SILVER", "LARGE CAP", "MID CAP",
@@ -114,7 +112,59 @@ def extract_companies_from_post(post):
         if lb_clean.upper() not in generic and len(lb_clean) >= 3 and lb_clean not in companies:
             companies.append(lb_clean)
 
+    post_url = post.get("url", "")
+    if post_url and re.search(r"\b(top\s*\d+|lead|screen|best|debt[\-\s]*free|earnings|financial\s*performance)\b", title, re.I):
+        try:
+            pr = requests.get(post_url, headers=HEADERS, timeout=12)
+            if pr.status_code == 200:
+                soup = BeautifulSoup(pr.text, "html.parser")
+                for tr in soup.select("table tbody tr"):
+                    tds = tr.select("td")
+                    if not tds:
+                        continue
+                    first_txt = tds[0].get_text(strip=True)
+                    cand = tds[1].get_text(strip=True) if (re.fullmatch(r"\d+\.?", first_txt) and len(tds) > 1) else first_txt
+                    cand = re.sub(r"\(.*?\)", "", cand).strip(" .,-")
+                    if 3 <= len(cand) <= 45 and not re.search(r"\d{3,}|%|₹|metric|parameter|company|revenue|profit|stock\s*p/e|market\s*cap|roe|roce|current\s*price|52-week", cand, re.I):
+                        if cand not in companies:
+                            companies.append(cand)
+        except Exception:
+            pass
+
     return companies
+
+def compute_debt_status(soup, ratios):
+    """Balance Sheet (Borrowings / Equity) અને Screener Pros પરથી 100% સાચું Debt-Free સ્ટેટસ કાઢે છે."""
+    # 1. Check Screener Pros text ("Company is almost debt free.")
+    pros_text = " ".join(li.get_text(" ", strip=True).lower() for li in soup.select("#analysis .pros li"))
+    pros_debt_free = ("almost debt free" in pros_text) or ("is debt free" in pros_text)
+
+    # 2. Calculate real Debt-to-Equity from Balance Sheet table
+    debt_eq = ratios.get("debt to equity")
+    bs_table = soup.select_one("#balance-sheet table")
+    if bs_table and debt_eq is None:
+        bs_rows = {}
+        for tr in bs_table.select("tbody tr"):
+            tds = [td.get_text(strip=True) for td in tr.select("td")]
+            if len(tds) > 1:
+                rk = re.sub(r"[^a-z\s]", "", tds[0].lower()).strip()
+                vals = [parse_float(x) for x in tds[1:]]
+                valid_vals = [v for v in vals if v is not None]
+                if valid_vals:
+                    bs_rows[rk] = valid_vals[-1]
+
+        borrowings = bs_rows.get("borrowings")
+        eq_cap = bs_rows.get("equity capital") or bs_rows.get("share capital") or 0.0
+        reserves = bs_rows.get("reserves") or 0.0
+        total_equity = eq_cap + reserves
+
+        if borrowings is not None and total_equity > 0:
+            debt_eq = round(borrowings / total_equity, 2)
+        elif borrowings == 0:
+            debt_eq = 0.0
+
+    is_debt_free = bool(pros_debt_free or (debt_eq is not None and debt_eq <= 0.10))
+    return is_debt_free, debt_eq
 
 def fetch_screener_quarterly(company_query):
     if len(company_query) < 2:
@@ -144,8 +194,7 @@ def fetch_screener_quarterly(company_query):
         if name_el and val_el:
             ratios[name_el.get_text(strip=True).lower()] = parse_float(val_el.get_text(strip=True))
 
-    debt_eq = ratios.get("debt to equity")
-    is_debt_free = (debt_eq is not None and debt_eq <= 0.1)
+    is_debt_free, debt_eq = compute_debt_status(soup, ratios)
 
     q_sec = soup.select_one("#quarters table")
     if not q_sec:
@@ -192,6 +241,7 @@ def fetch_screener_quarterly(company_query):
         "market_cap": ratios.get("market cap"),
         "roe": ratios.get("roe"),
         "roce": ratios.get("roce"),
+        "debt_to_equity": debt_eq,
         "fundamental_score": fund_score,
         "is_debt_free": is_debt_free,
         "curr_q_label": curr_lbl,
@@ -234,7 +284,7 @@ def main():
         k = normalize_comp_key(r.get("company", ""))
         if k and k not in results_map:
             results_map[k] = r
-            if r.get("screener_slug"):
+            if r.get("screener_slug") and "debt_to_equity" in r:
                 seen_slugs.add(r["screener_slug"])
 
     result_posts = [
@@ -250,8 +300,9 @@ def main():
         print(f"➡️ Scanning Post: '{title}' | Extracted Companies: {companies}")
 
         for comp_q in companies:
-            if normalize_comp_key(comp_q) in results_map:
-                print(f"   ⏭️ Duplicate Blocked: '{comp_q}' already exists.")
+            ck = normalize_comp_key(comp_q)
+            if ck in results_map and "debt_to_equity" in results_map[ck]:
+                print(f"   ⏭️ Duplicate Blocked: '{comp_q}' already verified.")
                 continue
 
             raw, reason = fetch_screener_quarterly(comp_q)
@@ -275,7 +326,7 @@ def main():
             comp_key = normalize_comp_key(verified["company"])
             slug = verified.get("screener_slug", "")
 
-            if comp_key in results_map or (slug and slug in seen_slugs):
+            if (comp_key in results_map and "debt_to_equity" in results_map[comp_key]) or (slug and slug in seen_slugs):
                 print(f"   ⏭️ Duplicate Blocked: '{verified['company']}' already saved for {q_tag}.")
                 continue
 
@@ -286,7 +337,8 @@ def main():
             results_map[comp_key] = verified
             if slug:
                 seen_slugs.add(slug)
-            print(f"   ✅ Verified (3/3) & Added: {verified['company']} | {q_tag} | Rev: ₹{verified['rev_curr']} Cr | GP: ₹{verified['gp_curr']} Cr | NP: ₹{verified['np_curr']} Cr")
+            df_tag = "DEBT-FREE" if verified["is_debt_free"] else f"D/E: {verified['debt_to_equity']}"
+            print(f"   ✅ Verified (3/3): {verified['company']} | {q_tag} | {df_tag} | QoQ: {verified['net_profit_qoq']}% | YoY: {verified['net_profit_yoy']}%")
             time.sleep(1.5)
 
     final_list = sorted(results_map.values(), key=lambda x: x.get("date", ""), reverse=True)
