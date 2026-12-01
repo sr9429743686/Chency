@@ -1,0 +1,22 @@
+name: MarketMunafa Quarterly Results Tracker
+
+on:
+  schedule:
+    # દર 3 કલાકે રિઝલ્ટ પેજ ઓટો-અપડેટ થશે
+    - cron: "30 */3 * * *"
+  workflow_dispatch:
+
+jobs:
+  update-results:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests beautifulsoup4
+      - name: Run Quarterly Results Bot
+        env:
+          WEB_GH_TOKEN: ${{ secrets.WEB_GH_TOKEN }}
+          WEB_REPO: "sr9429743686/marketmunafa-web"
+        run: python results_tracker_bot.py
